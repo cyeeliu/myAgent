@@ -10,6 +10,8 @@
 
 ---
 
+[![视频展示](cover.png)](https://www.bilibili.com/video/BV1pg11zAEka/?spm_id_from=333.1368.list.card_archive.click)
+
 ## 简介
 
 myAgent 把现代 coding agent 那套机器（工具调度、权限、hooks、todo、子代理、技能、上下文压缩、记忆、规划模式、cron、团队、worktree、MCP …）重新实现了一遍，但对接的是 **OpenAI 兼容的 Chat Completions** 端点（OpenAI / MiniMax / GLM / Kimi / DeepSeek 都能跑）。线格式是 OpenAI，但 agent 内部全程说 **Anthropic 风格的 content block**（`text` / `tool_use` / `tool_result`）——只有 `agent_core/adapter.py` 知道 OpenAI 格式，换 provider 只动这一个文件。
