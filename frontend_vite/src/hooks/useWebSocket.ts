@@ -29,7 +29,8 @@ import {
   ContextCompressionSummary,
   WsEvent,
 } from '../types';
-import { useChatStore, useTodoStore, useSessionStore, useHarnessStore } from '../stores';
+import { useChatStore, useTodoStore, useSessionStore, useHarnessStore, useEvalStore } from '../stores';
+import { useChatObservabilityStore } from '../stores/chatObservabilityStore';
 import type { TeamTask, TeamTaskStatus } from '../stores/sessionStore';
 import { webClient } from '../services/webClient';
 import {
@@ -556,6 +557,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
     setPaused,
     setInterruptResult,
     addToolCall,
+    updateToolCallArguments,
     addToolResult,
     markTimedOutExecutions,
     updateSubtask,
@@ -652,6 +654,8 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   // 断开连接
   const disconnect = useCallback(() => {
     webClient.disconnect();
+    // F-C1: reset seq tracking so a new session starts fresh
+    webClient.resetLastSeq();
   }, [setConnected]);
 
   const request = useCallback(
@@ -1592,6 +1596,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
       }),
       webClient.on('chat.final', ({ payload }) => {
         if (!shouldHandleSessionEvent(payload)) return;
+        useChatObservabilityStore.getState().incrementTurn();
 
         const currentMode = useSessionStore.getState().mode;
         const content = normalizeFinalContent(payload);
@@ -1895,6 +1900,15 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           applyTeamTaskToolCall(toolCall);
         }
       }),
+      webClient.on('chat.tool_call_delta', ({ payload }) => {
+        if (!shouldHandleSessionEvent(payload)) return;
+        const toolCallId = payload?.id as string | undefined;
+        if (!toolCallId) return;
+        const partialArgs = payload?.arguments;
+        if (partialArgs && typeof partialArgs === 'object') {
+          updateToolCallArguments(toolCallId, partialArgs as Record<string, unknown>);
+        }
+      }),
       webClient.on('chat.tool_result', ({ payload }) => {
         if (!shouldHandleSessionEvent(payload)) return;
         if (shouldDropDuplicatedEvent('chat.tool_result', payload)) return;
@@ -1994,7 +2008,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         // and periodically during streaming, so holding for the first visible reply
         // would just freeze the stat at 0 during loading.
         setContextCompressionStats(stats);
-        console.debug('[ws] context.usage', {
+        if (import.meta.env.DEV) console.debug('[ws] context.usage', {
           session_id: payload.session_id,
           rate,
           context_max: contextMax,
@@ -2397,7 +2411,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           proactiveType: (proactiveType as 'skill_recommend' | 'task_reminder' | 'need_exploration') || undefined,
         });
 
-        console.debug('[ws] proactive_recommendation', {
+        if (import.meta.env.DEV) console.debug('[ws] proactive_recommendation', {
           type: proactiveType,
           target: proactiveTarget,
           reason: proactiveReason,
@@ -2533,14 +2547,15 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         }
       }),
       webClient.on('chat.usage_summary', ({ payload }) => {
-        console.log('[usage_summary] received:', payload);
+        // F-L2: guard debug logging so it doesn't run in production
+        if (import.meta.env.DEV) console.debug('[usage_summary] received:', payload);
         if (!shouldHandleSessionEvent(payload)) {
-          console.log('[usage_summary] filtered by session check');
+          if (import.meta.env.DEV) console.debug('[usage_summary] filtered by session check');
           return;
         }
         const usage = payload.usage as UsageSummary | undefined;
         if (!usage) {
-          console.log('[usage_summary] no usage field in payload');
+          if (import.meta.env.DEV) console.debug('[usage_summary] no usage field in payload');
           return;
         }
         const { currentStreamId, messages } = useChatStore.getState();
@@ -2553,7 +2568,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             }
           }
         }
-        console.log('[usage_summary] targetId:', targetId, 'usage:', usage);
+        if (import.meta.env.DEV) console.debug('[usage_summary] targetId:', targetId, 'usage:', usage);
         if (targetId) {
           useChatStore.getState().setUsageSummary(targetId, usage);
         }
@@ -2638,7 +2653,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
             });
           }
         } else {
-          console.warn('[harness.stage_result] No stage field in payload, skipping update');
+          if (import.meta.env.DEV) console.warn('[harness.stage_result] No stage field in payload, skipping update');
         }
       }),
       webClient.on('harness.extension_ready', ({ payload }) => {
@@ -2712,6 +2727,35 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
         setThinking(false);
         useHarnessStore.getState().setHarnessRunning(false);
       }),
+      // ── Evaluation events ──
+      webClient.on('eval.progress', ({ payload }) => {
+        useEvalStore.getState().onEvalProgress(payload as any);
+      }),
+      webClient.on('eval.task_complete', ({ payload }) => {
+        useEvalStore.getState().onEvalTaskComplete(payload as any);
+      }),
+      webClient.on('eval.run.complete', ({ payload }) => {
+        useEvalStore.getState().onEvalRunComplete(payload as any);
+      }),
+      webClient.on('eval.run.error', ({ payload }) => {
+        useEvalStore.getState().onEvalRunError(payload as any);
+      }),
+      // ── Chat observability events ──
+      webClient.on('token.usage', ({ payload }) => {
+        useChatObservabilityStore.getState().onTokenUsage(payload as any);
+      }),
+      webClient.on('trace.span', ({ payload }) => {
+        useChatObservabilityStore.getState().onSpanEvent(payload as any);
+      }),
+      webClient.on('chat.compacted', ({ payload }) => {
+        useChatObservabilityStore.getState().onCompaction((payload as any)?.reason || 'unknown');
+      }),
+      webClient.on('chat.memory', ({ payload }) => {
+        useChatObservabilityStore.getState().onMemory((payload as any)?.extracted || '');
+      }),
+      webClient.on('context.usage', ({ payload }) => {
+        useChatObservabilityStore.getState().onContextUsage(payload as any);
+      }),
     ];
 
     return () => {
@@ -2720,6 +2764,7 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
   }, [
     addMessage,
     addToolCall,
+    updateToolCallArguments,
     addToolResult,
     appendTeamMemberOutputDelta,
     appendStreamContent,

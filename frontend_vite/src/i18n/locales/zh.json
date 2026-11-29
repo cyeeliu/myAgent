@@ -17,6 +17,7 @@
   },
   "nav": {
     "chat": "对话",
+    "navigation": "导航",
     "agent": "智能体",
     "teams": "团队",
     "sessions": "会话",
@@ -31,7 +32,8 @@
     "config": "配置信息",
     "browser": "浏览器服务",
     "logs": "日志",
-    "update": "更新"
+    "update": "更新",
+    "evals": "评测"
   },
   "team": {
     "members": "团队成员",
@@ -228,8 +230,11 @@
     "newSession": "新建会话",
     "sessionCreated": "已新建会话",
     "modePlan": "规划模式",
+    "modePlanDesc": "先探索再执行，需审批后操作",
     "modeAgent": "性能模式",
+    "modeAgentDesc": "直接执行，无需审批",
     "modeAgentTeam": "集群模式",
+    "modeAgentTeamDesc": "多智能体协作，自动分配任务",
     "modeAutoHarness": "自优化模式",
     "modeAutoHarnessDesc": "自动分析并优化目标仓库",
     "recording": "正在录音...（松开按钮自动发送）",
@@ -416,7 +421,11 @@
     "collapseSidebar": "收起侧边栏",
     "connectionStatus": "连接状态",
     "language": "语言",
-    "appearance": "外观"
+    "appearance": "外观",
+    "searchSessions": "搜索会话...",
+    "noSessionsFound": "未找到会话",
+    "noSessionsYet": "暂无会话，点击上方按钮新建",
+    "showMore": "显示更多（剩余 {{count}} 条）"
   },
   "heartbeat": {
     "title": "心跳管理",
@@ -1803,5 +1812,50 @@
   },
   "security": {
     "contentRetracted": "内容已因安全原因撤回"
+  },
+  "evals": {
+    "dataset": "数据集",
+    "model": "模型",
+    "mode": "模式",
+    "modeOnline": "在线",
+    "modeMock": "模拟",
+    "repeat": "重复",
+    "startRun": "开始评测",
+    "cancel": "取消",
+    "runHistory": "运行历史",
+    "noRuns": "暂无评测记录",
+    "progress": "进度",
+    "scorecard": "计分卡",
+    "taskResults": "任务结果",
+    "taskId": "任务 ID",
+    "status": "状态",
+    "metrics": "指标",
+    "judge": "判定",
+    "taskTrace": "任务追踪",
+    "selectRunPrompt": "从左侧选择一个评测运行查看结果",
+    "compare": "对比",
+    "trend": "趋势",
+    "observability": "可观测性",
+    "obsLive": "存活",
+    "obsReady": "就绪",
+    "obsDashboard": "实时仪表盘",
+    "obsMetrics": "指标快照",
+    "obsAlerts": "告警",
+    "obsNoActiveRuns": "无活跃运行",
+    "obsNoAlerts": "无告警"
+  },
+  "rightSidebar": {
+    "open": "打开侧边栏",
+    "close": "关闭侧边栏",
+    "tabFiles": "文件",
+    "tabEditor": "编辑器",
+    "tabTerminal": "终端",
+    "loading": "加载中...",
+    "error": "加载失败",
+    "emptyWorkspace": "工作区为空",
+    "noFileSelected": "请从文件列表中选择一个文件",
+    "terminalWelcome": "终端已就绪，输入命令并按 Enter 执行（Ctrl+L 清屏）",
+    "terminalPlaceholder": "输入命令...",
+    "terminalRunning": "正在执行..."
   }
 }

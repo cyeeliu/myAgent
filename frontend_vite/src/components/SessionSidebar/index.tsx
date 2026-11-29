@@ -5,7 +5,7 @@
  * Supports collapsed 48px icon-only mode matching the Pixso high-fidelity design.
  */
 
-import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import './SessionSidebar.css';
@@ -29,6 +29,9 @@ import appearanceSystemIcon from '../../assets/sidebar/appearance-system.svg';
 import appearanceDarkIcon from '../../assets/sidebar/appearance-dark.svg';
 import appearanceLightIcon from '../../assets/sidebar/appearance-light.svg';
 import { webRequest } from '../../services/webClient';
+import { useSessionStore } from '../../stores/sessionStore';
+import { SessionItem } from './SessionItem';
+import { Session } from '../../types';
 import {
   FEATURE_APP_UPDATER_UI,
   FEATURE_TEAMS_UI,
@@ -38,9 +41,10 @@ import {
   FEATURE_EXTENSIONS_UI,
   FEATURE_LOGS_UI,
   FEATURE_BROWSER_UI,
+  FEATURE_EVALS_UI,
 } from '../../featureFlags';
 
-type MainNavKey = 'chat' | 'skills' | 'agents' | 'teams' | 'sessions' | 'heartbeat' | 'cron' | 'channels' | 'extensions' | 'configpanel' | 'logspanel' | 'browserpanel' | 'updatepanel';
+type MainNavKey = 'chat' | 'skills' | 'agents' | 'teams' | 'sessions' | 'heartbeat' | 'cron' | 'channels' | 'extensions' | 'configpanel' | 'logspanel' | 'browserpanel' | 'updatepanel' | 'evals';
 
 interface SessionSidebarProps {
   activeNav: MainNavKey;
@@ -52,6 +56,9 @@ interface SessionSidebarProps {
   collapsed?: boolean;
   onCollapse?: () => void;
   onExpand?: () => void;
+  // F-H4: session list in sidebar
+  onRestoreSession?: (sessionId: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
 }
 
 interface NavItem {
@@ -62,8 +69,6 @@ interface NavItem {
 
 const mainNavItems: NavItem[] = [
   { key: 'chat', labelKey: 'nav.chat', icon: <img src={dialogueIcon} alt="" /> },
-  { key: 'agents', labelKey: 'nav.agent', icon: <img src={agentIcon} alt="" /> },
-  { key: 'sessions', labelKey: 'nav.sessions', icon: <img src={sessionIcon} alt="" /> },
   {
     key: 'teams',
     labelKey: 'nav.teams',
@@ -78,6 +83,15 @@ const mainNavItems: NavItem[] = [
   { key: 'skills', labelKey: 'nav.skills', icon: <img src={skillIcon} alt="" /> },
   { key: 'channels', labelKey: 'nav.channels', icon: <img src={channelIcon} alt="" /> },
   { key: 'extensions', labelKey: 'nav.extensions', icon: <img src={pluginIcon} alt="" /> },
+  {
+    key: 'evals',
+    labelKey: 'nav.evals',
+    icon: (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+      </svg>
+    ),
+  },
 ];
 
 const settingsNavItems: NavItem[] = [
@@ -102,6 +116,7 @@ const NAV_FLAG: Record<MainNavKey, boolean> = {
   logspanel: FEATURE_LOGS_UI,
   browserpanel: FEATURE_BROWSER_UI,
   updatepanel: FEATURE_APP_UPDATER_UI,
+  evals: FEATURE_EVALS_UI,
 };
 const visibleMainNavItems = mainNavItems.filter((item) => NAV_FLAG[item.key]);
 const visibleSettingsNavItems = settingsNavItems.filter((item) => NAV_FLAG[item.key]);
@@ -318,17 +333,41 @@ function AdvancedConfigPanel({
 export function SessionSidebar({
   activeNav,
   onNavigate,
-  sessionId: _sessionId,
+  sessionId,
   appVersion,
   isConnected,
   onNewSession,
   collapsed = false,
   onCollapse,
   onExpand,
+  onRestoreSession,
+  onDeleteSession,
 }: SessionSidebarProps) {
   const { t } = useTranslation();
   const [advancedConfigOpen, setAdvancedConfigOpen] = useState(false);
   const advancedBtnRef = useRef<HTMLButtonElement>(null);
+
+  // F-H4: session list with search
+  const { sessions } = useSessionStore();
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionVisibleCount, setSessionVisibleCount] = useState(15);
+  const filteredSessions = useMemo(() => {
+    if (!sessionSearch.trim()) return sessions;
+    const q = sessionSearch.toLowerCase();
+    return sessions.filter((s) => {
+      const title = (s.title || s.session_id || '').toLowerCase();
+      return title.includes(q);
+    });
+  }, [sessions, sessionSearch]);
+
+  const handleRestoreSession = useCallback((sid: string) => {
+    onRestoreSession?.(sid);
+    onNavigate('chat');
+  }, [onRestoreSession, onNavigate]);
+
+  const handleDeleteSession = useCallback((sid: string) => {
+    onDeleteSession?.(sid);
+  }, [onDeleteSession]);
 
   // Tooltip state for collapsed mode
   const [hoveredNav, setHoveredNav] = useState<string | null>(null);
@@ -518,9 +557,9 @@ export function SessionSidebar({
         </button>
       </div>
 
-      {/* 智能体 Section */}
+      {/* Navigation Section */}
       <div className="nav-section">
-        <div className="nav-section-label">{t('nav.agent')}</div>
+        <div className="nav-section-label">{t('nav.navigation')}</div>
         <button className="new-chat-btn" onClick={handleNewSession}>
           <span className="new-chat-btn__left">
             <img src={plusIcon} alt="" />
@@ -539,6 +578,46 @@ export function SessionSidebar({
             </button>
           ))}
         </nav>
+      </div>
+
+      {/* F-H4: Quick session list with search — switch sessions without leaving chat */}
+      <div className="sidebar-sessions-section">
+        <div className="sidebar-sessions-header">
+          <span className="nav-section-label">{t('nav.sessions')}</span>
+        </div>
+        <input
+          type="text"
+          className="sidebar-sessions-search"
+          placeholder={t('sessionSidebar.searchSessions')}
+          value={sessionSearch}
+          onChange={(e) => { setSessionSearch(e.target.value); setSessionVisibleCount(15); }}
+        />
+        <div className="sidebar-sessions-list">
+          {filteredSessions.slice(0, sessionVisibleCount).map((s: Session) => (
+            <SessionItem
+              key={s.session_id}
+              session={s}
+              isActive={s.session_id === sessionId}
+              onClick={() => handleRestoreSession(s.session_id)}
+              onDelete={() => handleDeleteSession(s.session_id)}
+            />
+          ))}
+          {filteredSessions.length === 0 && (
+            <div className="sidebar-sessions-empty">
+              {sessionSearch.trim()
+                ? t('sessionSidebar.noSessionsFound')
+                : t('sessionSidebar.noSessionsYet')}
+            </div>
+          )}
+          {filteredSessions.length > sessionVisibleCount && (
+            <button
+              className="sidebar-sessions-more"
+              onClick={() => setSessionVisibleCount((c) => c + 20)}
+            >
+              {t('sessionSidebar.showMore', { count: filteredSessions.length - sessionVisibleCount })}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Settings Section */}

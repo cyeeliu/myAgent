@@ -24,7 +24,11 @@ def update_context(context: dict, messages: list) -> dict:
     out = dict(context)
     out["memories"] = memories
     out["connected_mcp"] = list(_mcp_clients().keys())
-    out["active_teammates"] = list(active_teammates.keys())
+    # C-H9: filter active_teammates by the current session_dir to prevent
+    # cross-session leakage (session B seeing session A's teammates).
+    from agent_core.env import session_dir
+    from agent_core.team_state import registry
+    out["active_teammates"] = registry.active_names_for_session(str(session_dir()))
     return out
 
 def prepare_context(messages: list) -> list:
@@ -63,3 +67,88 @@ def inject_background_notifications(session: Session):
         # context_messages only.
         session.append_context({"role": "user", "content": [
             {"type": "text", "text": note} for note in notes]})
+
+
+def inject_team_messages(session: Session):
+    """Inject pending team messages from the boss's inbox into the LLM context.
+
+    A2A pattern: when a teammate sends a result/message to the boss, the bus
+    team callback re-invokes the boss session. This function drains the boss
+    inbox at the top of each loop iteration (like inject_background_notifications)
+    so messages are surfaced to the model as context-only user content — they
+    never land in the durable chat record (the assistant's reply does, via
+    append_both as usual).
+
+    Protocol messages (plan_approval_request, shutdown_request, etc.) are
+    routed by consume_boss_inbox and left for check_inbox to handle explicitly.
+
+    Stale team detection: if there are teams with no active teammates but
+    the boss hasn't received a final result, synthesize a notification so
+    the boss doesn't hang forever waiting for a team that already finished.
+    """
+    from agent_core.bus import consume_boss_inbox
+    msgs = consume_boss_inbox(route_protocol=True)
+
+    # T-L2: Stale team detection — if a team was started (bus tap
+    # registered for this session) but all teammates have exited and
+    # no messages were received, synthesize a [TEAM STALE] notification
+    # so the boss doesn't hang forever waiting for a team that already
+    # finished (e.g., A2A callback wasn't registered, session was
+    # evicted and rehydrated, watchdog missed the exit).
+    try:
+        from agent_core.team_state import registry
+        from agent_core.bus import _bus_taps
+        from agent_core.env import session_dir
+        cur_sd = str(session_dir())
+        active = registry.active_names_for_session(cur_sd)
+        has_team = cur_sd in _bus_taps or any(
+            str(k) == cur_sd for k in _bus_taps)
+        if has_team and not active and not msgs:
+            msgs = [{
+                "from": "watchdog",
+                "to": "boss",
+                "content": "All teammates have exited but no final "
+                           "result was received. The team may have "
+                           "completed — check task status.",
+                "type": "result",
+                "metadata": {"watchdog": True, "stale": True},
+            }]
+    except Exception:
+        pass
+
+    if not msgs:
+        return
+    # Inject ALL messages — including protocol messages (plan_approval_request,
+    # shutdown_response, etc.) — so the boss LLM can see everything and act
+    # on request_ids. Previously, mixed protocol + result messages caused
+    # protocol messages to be silently dropped (T-H1), and request_id was
+    # never included in the formatted output (T-C2).
+    lines = []
+    for m in msgs:
+        mtype = m.get("type", "message")
+        sender = m.get("from", "?")
+        content = m.get("content", "")
+        meta = m.get("metadata", {})
+        req_id = meta.get("request_id", "")
+        # Mark watchdog messages specially so the model knows the team
+        # finished or timed out.
+        if meta.get("watchdog"):
+            if meta.get("timeout"):
+                lines.append(f"[TEAM TIMEOUT] {content}")
+            else:
+                lines.append(f"[TEAM COMPLETE] {content}")
+        elif mtype == "plan_approval_request":
+            # Include request_id so the boss can call review_plan(req_id, ...)
+            lines.append(f"[plan_approval_request from {sender}] "
+                         f"req:{req_id} {content[:2000]}")
+        elif mtype == "result":
+            member_done = meta.get("member_done", False)
+            tag = "member_done" if member_done else "result"
+            lines.append(f"[{tag} from {sender}] {content[:2000]}")
+        else:
+            tag = f" req:{req_id}" if req_id else ""
+            lines.append(f"[team:{mtype} from {sender}]{tag} {content[:2000]}")
+    if lines:
+        session.append_context({"role": "user", "content": [
+            {"type": "text", "text": "<team_messages>\n" + "\n".join(lines) +
+             "\n</team_messages>"}]})

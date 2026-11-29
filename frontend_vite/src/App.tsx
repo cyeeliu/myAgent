@@ -7,6 +7,7 @@
 import { useState, useCallback, useEffect, useRef, Component, ReactNode, useMemo } from 'react';
 import { ChatPanel } from './components/ChatPanel';
 import { SessionSidebar } from './components/SessionSidebar';
+import { RightSidebar } from './components/RightSidebar';
 import { SkillPanel } from './components/SkillPanel';
 import { AgentPanel } from './components/AgentPanel/index';
 import { TeamPanel } from './components/TeamPanel';
@@ -15,6 +16,7 @@ import { HeartbeatPanel } from './components/HeartbeatPanel';
 import CronPanel from './components/CronPanel';
 import { ToolPanel } from './components/ToolPanel';
 import { ConfigPanel } from './components/ConfigPanel';
+import { EvalsPanel } from './components/EvalsPanel';
 import { LogsPanel } from './components/LogsPanel';
 import { ChannelsPanel } from './components/ChannelsPanel';
 import { BrowserPanel } from './components/BrowserPanel';
@@ -35,6 +37,7 @@ import {
   FEATURE_EXTENSIONS_UI,
   FEATURE_LOGS_UI,
   FEATURE_BROWSER_UI,
+  FEATURE_EVALS_UI,
 } from './featureFlags';
 import { HeartbeatMessageModal } from './features/HeartbeatMessageModal';
 import {
@@ -52,7 +55,7 @@ import { useWebSocket } from './hooks';
 import { webRequest } from './services/webClient';
 import { useTeamPanelState } from './features/teamPanelState';
 import { AgentMode, MediaItem, UserAnswer, ModelEntry } from './types';
-import { useSessionStore, useChatStore, useTodoStore, useHarnessStore } from './stores';
+import { useSessionStore, useChatStore, useTodoStore, useHarnessStore, useChatObservabilityStore } from './stores';
 import { useTranslation } from 'react-i18next';
 import {
   normalizeA2UIEnabled,
@@ -69,7 +72,7 @@ import {
 import type { DesktopSaveApiResult } from './utils/desktopSave';
 import './App.css';
 
-type MainNavKey = 'chat' | 'skills' | 'agents' | 'teams' | 'sessions' | 'heartbeat' | 'cron' | 'channels' | 'extensions' | 'configpanel' | 'logspanel' | 'browserpanel' | 'updatepanel';
+type MainNavKey = 'chat' | 'skills' | 'agents' | 'teams' | 'sessions' | 'heartbeat' | 'cron' | 'channels' | 'extensions' | 'configpanel' | 'logspanel' | 'browserpanel' | 'updatepanel' | 'evals';
 
 type AgentsTeamsSavePayload = {
   agents: Record<string, {
@@ -172,6 +175,50 @@ function ErrorFallback({ error }: { error: Error | null }) {
   );
 }
 
+// F-M7: Panel-level error boundary — isolates panel crashes so the rest of the app
+// (especially chat) keeps working. Shows a compact in-panel error with a retry button.
+class PanelErrorBoundary extends Component<
+  { children: ReactNode; panelName?: string },
+  { hasError: boolean; error: Error | null }
+> {
+  constructor(props: { children: ReactNode; panelName?: string }) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
+    console.error('Panel Error:', this.props.panelName ?? 'unknown', error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex flex-col items-center justify-center h-full p-8 bg-bg text-text">
+          <div className="max-w-lg card w-full">
+            <h2 className="text-lg font-bold text-danger mb-2">
+              {this.props.panelName ?? 'Panel'} Error
+            </h2>
+            <p className="text-text-muted text-sm mb-3">
+              {this.state.error?.message || 'An unexpected error occurred.'}
+            </p>
+            <button
+              onClick={() => this.setState({ hasError: false, error: null })}
+              className="btn primary text-sm"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 
 
 // 会话 ID 持久化（使用 sessionStorage：同标签页刷新保留，多标签页隔离）
@@ -258,6 +305,8 @@ function AppContent() {
   const [hasVisitedSkills, setHasVisitedSkills] = useState(false);
   const [hasVisitedChannels, setHasVisitedChannels] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [rightSidebarOpen, setRightSidebarOpen] = useState(false);
+  const [rightSidebarWidth, setRightSidebarWidth] = useState(380);
   const startupUpdateCheckRef = useRef(false);
   /** 从 SkillNet 等入口跳转配置页时，首次展开对应配置分组（如第三方服务） */
   const [configInitialExpandGroup, setConfigInitialExpandGroup] = useState<string | null>(null);
@@ -294,6 +343,7 @@ function AppContent() {
       logspanel: !FEATURE_LOGS_UI,
       browserpanel: !FEATURE_BROWSER_UI,
       updatepanel: !FEATURE_APP_UPDATER_UI,
+      evals: !FEATURE_EVALS_UI,
     };
     if (disabled[activeNav]) {
       setActiveNav('chat');
@@ -321,12 +371,14 @@ function AppContent() {
   const shareExportTokenRef = useRef(0);
   /** 为 true 表示刚从「会话列表」恢复；history 为空时在 useEffect 的 onEmpty 中提示一次 */
   const historyRestoreFromPanelHintRef = useRef(false);
+  /** 跟踪上一次 history 加载的 sessionId，用于区分「重连」与「切换会话」 */
+  const prevHistorySessionIdRef = useRef<string | null>(null);
 
 
 
   const { setCurrentSession, setSessions, setAvailableModels, setMode, mode, heartbeatMessage,
     heartbeatUpdatedAt, teamTaskEvents, teamTasks, teamMembers, setTeamLeaderMemberIds,
-    updateSession } = useSessionStore();
+    updateSession, removeSession } = useSessionStore();
   const {
     teamAreaExpanded,
     teamAreaActiveTab,
@@ -876,6 +928,14 @@ function AppContent() {
     // 仅处理以 sess_ 开头的会话 ID
     if (!sessionId.startsWith('sess_')) return;
 
+    // 重连守卫：若 agent 正在处理中且 sessionId 未变（WS 重连而非切换会话），
+    // 跳过 history 重载以避免 clearMessages() 清空进行中的流式状态。
+    const isReconnect = prevHistorySessionIdRef.current === sessionId;
+    prevHistorySessionIdRef.current = sessionId;
+    if (isReconnect && useChatStore.getState().isProcessing) {
+      return;
+    }
+
     // 新建会话时跳过历史加载
     const isNew = useChatStore.getState().isNewSession;
     if (isNew) {
@@ -1010,6 +1070,30 @@ function AppContent() {
             }
           }
         }
+      },
+      onTodoReplay: (item) => {
+        if (sessionIdRef.current !== sessionId) {
+          return;
+        }
+        const { setTodos } = useTodoStore.getState();
+        setTodos(item.todos as Parameters<typeof setTodos>[0]);
+      },
+      onObsReplay: (item) => {
+        if (sessionIdRef.current !== sessionId) {
+          return;
+        }
+        const now = Date.now();
+        useChatObservabilityStore.getState().restore({
+          totalTokensIn: item.total_tokens_in || 0,
+          totalTokensOut: item.total_tokens_out || 0,
+          tokenUsage: item.last_token_usage || null,
+          spanEvents: (item.spans || []).map((s, i) => ({ ...s, timestamp: now - (item.spans!.length - i) })),
+          compactionEvents: (item.compactions || []).map((c, i) => ({ ...c, timestamp: now - (item.compactions!.length - i) })),
+          memoryEvents: (item.memories || []).map((m, i) => ({ ...m, timestamp: now - (item.memories!.length - i) })),
+          contextUsage: item.last_context_usage || null,
+          toolCallCount: item.tool_call_count || 0,
+          turnCount: item.turn_count || 0,
+        });
       },
       onError: (message) => {
         console.warn('[history.restore]', message);
@@ -1533,6 +1617,15 @@ function AppContent() {
         collapsed={sidebarCollapsed}
         onCollapse={() => setSidebarCollapsed(true)}
         onExpand={() => setSidebarCollapsed(false)}
+        onRestoreSession={(sid) => void handleRestoreSession(sid)}
+        onDeleteSession={async (sid) => {
+          try {
+            await request('session.delete', { session_id: sid });
+            removeSession(sid);
+          } catch (error) {
+            console.error('Failed to delete session:', error);
+          }
+        }}
       />
 
       {/* Main Content */}
@@ -1549,111 +1642,150 @@ function AppContent() {
           </div>
         )}
 
-        {activeNav === 'chat' && (
-          <>
-            <div className={`flex-1 flex min-h-0 overflow-hidden ${isTeamAreaExpanded ? '' : 'card'}`}>
-              {/* Chat Panel - 在展开时可拖拽调整宽度 */}
-              <div
-                className={`flex flex-col min-w-0 min-h-0 ${isTeamAreaExpanded ? '' : 'flex-1'}`}
-                style={isTeamAreaExpanded ? { width: `${chatPanelWidthPct}%` } : undefined}
-              >
-                <div className={`flex-1 min-h-0 ${isTeamAreaExpanded ? 'card rounded-l-lg rounded-r-none' : ''}`}>
-                  <ChatPanel
-                    onSendMessage={handleSendMessage}
-                    onPersistMedia={handlePersistMedia}
-                    onInterrupt={handleInterrupt}
-                    onCancel={handleCancel}
-                    onSwitchMode={handleSwitchMode}
-                    isProcessing={isProcessing}
-                    onNewSession={handleNewSession}
-                    onUserAnswer={handleUserAnswer}
-                    onExportShare={handleExportShare}
-                    isExportingShare={isExportingShare}
-                    canExportShare={Boolean(sessionId && sessionId !== 'new' && (!isProcessing || isPaused))}
-                    teamAreaExpanded={isTeamAreaExpanded}
-                    historyPager={
-                      historyPagerMeta
-                        ? {
-                            loadedPages: historyPagerMeta.loadedPages,
-                            totalPages: historyPagerMeta.totalPages,
-                            loadingMore: historyLoadingMore,
-                            onLoadMore: handleLoadMoreHistory,
-                          }
-                        : null
-                    }
-                  />
+        <div style={activeNav !== 'chat' ? { display: 'none' } : { display: 'contents' }}>
+            {/* Right sidebar toggle button */}
+            <button
+              className={`right-sidebar-toggle ${rightSidebarOpen ? 'right-sidebar-toggle--active' : ''}`}
+              onClick={() => setRightSidebarOpen((v) => !v)}
+              title={rightSidebarOpen ? t('rightSidebar.close') : t('rightSidebar.open')}
+              style={{ position: 'absolute', top: 12, right: 16, zIndex: 10 }}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 3.75v16.5m16.5-16.5v16.5M3.75 8.25h16.5M3.75 15.75h16.5" />
+              </svg>
+            </button>
+
+            <div className="flex flex-1 min-h-0 overflow-hidden">
+              <div className={`flex-1 flex min-h-0 overflow-hidden ${isTeamAreaExpanded ? '' : 'card'}`}>
+                {/* Chat Panel - 在展开时可拖拽调整宽度 */}
+                <div
+                  className={`flex flex-col min-w-0 min-h-0 ${isTeamAreaExpanded ? '' : 'flex-1'}`}
+                  style={isTeamAreaExpanded ? { width: `${chatPanelWidthPct}%` } : undefined}
+                >
+                  <div className={`flex-1 min-h-0 ${isTeamAreaExpanded ? 'card rounded-l-lg rounded-r-none' : ''}`}>
+                    <ChatPanel
+                      onSendMessage={handleSendMessage}
+                      onPersistMedia={handlePersistMedia}
+                      onInterrupt={handleInterrupt}
+                      onCancel={handleCancel}
+                      onSwitchMode={handleSwitchMode}
+                      isProcessing={isProcessing}
+                      onNewSession={handleNewSession}
+                      onUserAnswer={handleUserAnswer}
+                      onExportShare={handleExportShare}
+                      isExportingShare={isExportingShare}
+                      canExportShare={Boolean(sessionId && sessionId !== 'new' && (!isProcessing || isPaused))}
+                      teamAreaExpanded={isTeamAreaExpanded}
+                      historyPager={
+                        historyPagerMeta
+                          ? {
+                              loadedPages: historyPagerMeta.loadedPages,
+                              totalPages: historyPagerMeta.totalPages,
+                              loadingMore: historyLoadingMore,
+                              onLoadMore: handleLoadMoreHistory,
+                            }
+                          : null
+                      }
+                    />
+                  </div>
                 </div>
+
+                {/* 可拖拽分割线 */}
+                {isTeamAreaExpanded && (
+                  <div
+                    className="shrink-0 w-1 cursor-col-resize bg-[var(--bg)] hover:bg-gray-400 active:bg-gray-500 transition-colors"
+                    onMouseDown={handleDividerMouseDown}
+                  />
+                )}
+
+                {/* Tool Panel / Expanded Team Panel */}
+                {toolPanelHasContent && (
+                  <ToolPanel
+                    sessionId={sessionId}
+                    teamAreaExpanded={teamAreaExpanded}
+                    teamAreaActiveTab={teamAreaActiveTab}
+                    teamAreaActiveDetailTab={teamAreaActiveDetailTab}
+                    teamAreaSelectedMemberId={teamAreaSelectedMemberId}
+                    setTeamAreaExpanded={setTeamAreaExpanded}
+                    setTeamAreaActiveTab={setTeamAreaActiveTab}
+                    setTeamAreaActiveDetailTab={setTeamAreaActiveDetailTab}
+                    setTeamAreaSelectedMemberId={setTeamAreaSelectedMemberId}
+                  />
+                )}
               </div>
 
-              {/* 可拖拽分割线 */}
-              {isTeamAreaExpanded && (
-                <div
-                  className="shrink-0 w-1 cursor-col-resize bg-[var(--bg)] hover:bg-gray-400 active:bg-gray-500 transition-colors"
-                  onMouseDown={handleDividerMouseDown}
-                />
-              )}
-
-              {/* Tool Panel / Expanded Team Panel */}
-              {toolPanelHasContent && (
-                <ToolPanel
-                  sessionId={sessionId}
-                  teamAreaExpanded={teamAreaExpanded}
-                  teamAreaActiveTab={teamAreaActiveTab}
-                  teamAreaActiveDetailTab={teamAreaActiveDetailTab}
-                  teamAreaSelectedMemberId={teamAreaSelectedMemberId}
-                  setTeamAreaExpanded={setTeamAreaExpanded}
-                  setTeamAreaActiveTab={setTeamAreaActiveTab}
-                  setTeamAreaActiveDetailTab={setTeamAreaActiveDetailTab}
-                  setTeamAreaSelectedMemberId={setTeamAreaSelectedMemberId}
+              {/* Right Sidebar — workspace browser, editor, terminal */}
+              {rightSidebarOpen && (
+                <RightSidebar
+                  width={rightSidebarWidth}
+                  onResize={setRightSidebarWidth}
                 />
               )}
             </div>
-          </>
-        )}
+        </div>
         {activeNav === 'agents' && (
           <div className="app-section">
-            <AgentPanel sessionId={sessionId} />
+            <PanelErrorBoundary panelName="Agent">
+              <AgentPanel sessionId={sessionId} />
+            </PanelErrorBoundary>
+          </div>
+        )}
+        {FEATURE_EVALS_UI && activeNav === 'evals' && (
+          <div className="app-section">
+            <PanelErrorBoundary panelName="Evals">
+              <EvalsPanel />
+            </PanelErrorBoundary>
           </div>
         )}
         {FEATURE_TEAMS_UI && activeNav === 'teams' && (
           <div className="app-section">
-            <TeamPanel />
+            <PanelErrorBoundary panelName="Team">
+              <TeamPanel />
+            </PanelErrorBoundary>
           </div>
         )}
         {activeNav === 'sessions' && (
           <div className="app-section">
-            <SessionsPanel
-              currentSessionId={sessionId}
-              isConnected={isConnected}
-              isProcessing={isProcessing}
-              onRestoreSession={handleRestoreSession}
-            />
+            <PanelErrorBoundary panelName="Sessions">
+              <SessionsPanel
+                currentSessionId={sessionId}
+                isConnected={isConnected}
+                isProcessing={isProcessing}
+                onRestoreSession={handleRestoreSession}
+              />
+            </PanelErrorBoundary>
           </div>
         )}
         {FEATURE_HEARTBEAT_UI && activeNav === 'heartbeat' && (
           <div className="app-section">
-            <HeartbeatPanel />
+            <PanelErrorBoundary panelName="Heartbeat">
+              <HeartbeatPanel />
+            </PanelErrorBoundary>
           </div>
         )}
         {FEATURE_CRON_UI && activeNav === 'cron' && (
           <div className="app-section">
-            <CronPanel sessionId={sessionId} />
+            <PanelErrorBoundary panelName="Cron">
+              <CronPanel sessionId={sessionId} />
+            </PanelErrorBoundary>
           </div>
         )}
         {activeNav === 'configpanel' && (
           <div className="app-section">
-            <ConfigPanel
-              config={serverConfig}
-              isConnected={isConnected}
-              onSaveConfig={saveConfigAndRestart}
-              onSaveAllConfig={saveAllConfigAndRestart}
-              onValidateModel={validateModelConfig}
-              initialExpandGroupTag={configInitialExpandGroup}
-              onModelsReplaceAll={handleModelsReplaceAll}
-              onModelValidate={validateModelConfig}
-              onModelsRefresh={handleModelsRefresh}
-              onAgentsTeamsSave={handleAgentsTeamsSave}
-            />
+            <PanelErrorBoundary panelName="Config">
+              <ConfigPanel
+                config={serverConfig}
+                isConnected={isConnected}
+                onSaveConfig={saveConfigAndRestart}
+                onSaveAllConfig={saveAllConfigAndRestart}
+                onValidateModel={validateModelConfig}
+                initialExpandGroupTag={configInitialExpandGroup}
+                onModelsReplaceAll={handleModelsReplaceAll}
+                onModelValidate={validateModelConfig}
+                onModelsRefresh={handleModelsRefresh}
+                onAgentsTeamsSave={handleAgentsTeamsSave}
+              />
+            </PanelErrorBoundary>
           </div>
         )}
         {FEATURE_LOGS_UI && activeNav === 'logspanel' && (

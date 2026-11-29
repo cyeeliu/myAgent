@@ -1,9 +1,12 @@
 """agent_core.session — extracted from code.py (s20 comprehensive agent)."""
+import logging
 from dataclasses import dataclass, asdict, field
 import queue
 import threading
 
 from agent_core.waitlock import WaitLock
+
+logger = logging.getLogger(__name__)
 
 
 EVENT_KINDS = ("token", "text", "tool_start", "tool_result",
@@ -86,6 +89,20 @@ class FuturePermission(Permission):
         except Exception:
             return {"allow": False, "modify": None}
 
+
+class DenyAllPermission(Permission):
+    """Permission subclass for background teammate threads.
+
+    Teammates run in daemon threads with no user to ask. The policy "ask"
+    level would block forever (CliPermission reads stdin; FuturePermission
+    waits 120s for a UI response that never comes). Instead, we deny any
+    tool that isn't explicitly "allow" — the hardcoded safety backstop in
+    check_permission still runs (deny-list bash, path escape), so this
+    only affects the policy gate, not the safety net.
+    """
+    def request(self, block) -> dict:
+        return {"allow": False, "modify": None}
+
 @dataclass
 class Session:
     """Per-conversation state lifted out of module globals.
@@ -131,8 +148,8 @@ class Session:
         for sink in self.record_sinks:
             try:
                 sink.append(msg)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("record_sink append failed: %s", e)
 
     def append_context(self, msg: dict) -> None:
         """Append an agent-internal control message to the LLM context ONLY —
